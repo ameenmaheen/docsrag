@@ -1,3 +1,4 @@
+import logging
 from types import SimpleNamespace
 
 import httpx
@@ -93,3 +94,52 @@ def test_model_comes_from_env(monkeypatch):
 def test_model_falls_back_to_default(monkeypatch):
     monkeypatch.delenv('LLM_MODEL', raising=False)
     assert OllamaGenerator().model == 'llama3.2:3b'
+
+def fake_chunk(text, done=False):
+    return SimpleNamespace(
+        message=SimpleNamespace(content=text),
+        model='fake-model',
+        done=done,
+        prompt_eval_count=7 if done else None,
+        eval_count=3 if done else None,
+        eval_duration=1_000_000_000 if done else None,
+        load_duration=0 if done else None,
+        done_reason='stop' if done else None,
+    )
+
+
+class StreamClient:
+    def __init__(self):
+        self.last_kwargs = None
+
+    def chat(self, **kwargs):
+        self.last_kwargs = kwargs
+        return iter([fake_chunk('Hel'), fake_chunk('lo'), fake_chunk('', done=True)])
+
+
+def test_stream_chat_yields_text_then_result():
+    gen = OllamaGenerator(model='x')
+    gen._client = StreamClient()
+    events = list(gen.stream_chat([{'role': 'user', 'content': 'hi'}]))
+    assert [e.text for e in events[:-1]] == ['Hel', 'lo']
+    final = events[-1].result
+    assert final.text == 'Hello'
+    assert final.prompt_tokens == 7
+    assert final.completion_tokens == 3
+    assert final.ttft_s is not None
+    assert gen._client.last_kwargs['stream'] is True
+
+
+def test_num_ctx_is_sent_when_configured():
+    gen = OllamaGenerator(model='x', num_ctx=4096)
+    gen._client = FlakyClient(failures=0)
+    gen.generate('hi')
+    assert gen._client.last_kwargs['options']['num_ctx'] == 4096
+
+
+def test_warning_when_prompt_fills_context(caplog):
+    gen = OllamaGenerator(model='x', num_ctx=5)
+    gen._client = FlakyClient(failures=0)
+    with caplog.at_level(logging.WARNING, logger='docsrag.llm'):
+        gen.generate('hi')
+    assert 'truncated' in caplog.text
