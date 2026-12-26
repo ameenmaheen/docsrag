@@ -44,6 +44,7 @@ class Generator(Protocol):
         seed: int | None = None,
         stop: list[str] | None = None,
         max_tokens: int | None = None,
+        json_schema:dict | None = None
     ) -> GenerationResult: ...
 
 
@@ -75,13 +76,14 @@ class OllamaGenerator:
         seed: int | None = None,
         stop: list[str] | None = None,
         max_tokens: int | None = None,
+        json_schema:dict | None = None
     ) -> GenerationResult:
         messages = []
         if system:
             messages.append({'role': 'system', 'content': system})
         messages.append({'role': 'user', 'content': prompt})
         options = self._build_options(temperature, seed, stop, max_tokens)
-        resp, latency_s = self._chat_with_retry(messages, options)
+        resp, latency_s = self._chat_with_retry(messages, options,json_schema)
         result = self._to_result(resp, latency_s)
         self._check_context(result)  # NEW
         log.info(
@@ -143,12 +145,15 @@ class OllamaGenerator:
             options['num_ctx'] = self.num_ctx
         return options
 
-    def _chat_with_retry(self, messages: list[dict], options: dict):
+    def _chat_with_retry(self, messages: list[dict], options: dict, json_schema:dict | None = None):
         for attempt in range(1, self.max_retries + 1):
             try:
                 start = time.perf_counter()
                 resp = self._client.chat(
-                    model=self.model, messages=messages, options=options
+                    model=self.model,
+                    messages=messages,
+                    options=options,
+                    format=json_schema
                 )
                 return resp, time.perf_counter() - start
             except ollama.ResponseError as e:

@@ -143,3 +143,10 @@ def test_warning_when_prompt_fills_context(caplog):
     with caplog.at_level(logging.WARNING, logger='docsrag.llm'):
         gen.generate('hi')
     assert 'truncated' in caplog.text
+
+def test_json_schema_is_passed_as_format():
+    gen = OllamaGenerator(model='x')
+    gen._client = FlakyClient(failures=0)
+    schema = {'type': 'object'}
+    gen.generate('hi', json_schema=schema)
+    assert gen._client.last_kwargs['format'] == schema
