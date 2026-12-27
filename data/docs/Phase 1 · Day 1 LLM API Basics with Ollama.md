@@ -1,0 +1,542 @@
+# Phase 1 · Day 1: LLM API Basics with Ollama
+
+*Self-contained study guide, about 1.5 hours. Everything you need for today is in this doc, so you don’t have to hop between websites.*
+
+## Today’s goal
+
+By the end of today you will have:
+
+1. Called a local model over raw HTTP, so you see what an “LLM API” really is.
+2. Called it through the Python SDK and understood every field of the response.
+3. A reusable `llm.py` with `generate()` that has timeouts, retries, and token and latency reporting.
+4. Tests for it that run without Ollama.
+
+## Time plan
+
+- 0:00–0:15: Part 1, concepts
+- 0:15–0:30: Part 2, setup
+- 0:30–0:45: Part 3, raw HTTP call
+- 0:45–1:00: Part 4, SDK call and response inspection
+- 1:00–1:30: Parts 5 and 6, build `llm.py` and its tests
+
+---
+
+## Part 1: Concepts (15 min)
+
+### 1.1 What “calling an LLM” means
+
+An LLM service is a program that listens on a port and accepts a JSON request, then returns JSON. Hosted providers do this over the internet. Ollama does exactly the same thing on your own machine, at `http://localhost:11434`. The Python SDK is only a thin wrapper that builds the JSON, sends it, and parses the reply.
+
+### 1.2 Messages and roles
+
+A chat request is a list of messages. Each message has a `role` and `content`:
+
+- `system`: standing instructions (“You are a concise ML engineer”). Set once at the start.
+- `user`: what the person asks.
+- `assistant`: what the model said earlier (used when you replay a conversation).
+
+### 1.3 The API is stateless
+
+The model remembers nothing between calls. A “conversation” is you re-sending the whole message list every time. This is why Day 3 builds a history manager, and why RAG works: you paste retrieved text into the prompt yourself.
+
+### 1.4 Tokens and the context window
+
+Models read and write **tokens**, which are word fragments (roughly 3/4 of an English word on average). Two limits matter:
+
+- **Context window:** the maximum number of tokens (prompt + answer) the model can handle in one call.
+- **Max output tokens:** the cap you set on the answer length. In Ollama this is the `num_predict` option.
+
+**Gotcha that will matter on Day 7:** Ollama runs models with a fairly small default context size (`num_ctx`), and a prompt longer than that gets truncated without a loud error. When we paste retrieved chunks into prompts, we will set `num_ctx` explicitly and check `prompt_tokens` in the response.
+
+### 1.5 Sampling parameters
+
+- **temperature:** 0 means the model almost always picks the most likely next token (more repeatable). Higher values add randomness. Day 2 measures this.
+- **seed:** fixing it makes sampling repeatable on the same setup.
+- **num\_predict:** the max tokens to generate.
+
+### 1.6 What Ollama is
+
+Ollama is a local server that downloads and runs open models. Under the hood it uses `llama.cpp`, and models are stored in **GGUF** files that are usually **quantized** (for example 4-bit weights). You will see tags like `q4_K_M` on model names. This is the same idea as INT8 quantization in your Phase 3 flagship project, so keep an eye on how quantization trades quality for size and speed.
+
+Useful commands:
+
+- `ollama pull <model>`: download a model
+- `ollama list`: show downloaded models
+- `ollama run <model>`: chat in the terminal
+- `ollama ps`: show models currently loaded in memory
+- `ollama serve`: start the server (the desktop app usually does this for you)
+
+### 1.7 The response object: fields to know
+
+| Field | Meaning |
+| --- | --- |
+| `message.content` | The model’s answer text |
+| `model` | Which model answered |
+| `done_reason` | Why it stopped: `stop` (finished naturally) or `length` (hit the token cap) |
+| `prompt_eval_count` | Tokens in your prompt (input) |
+| `eval_count` | Tokens generated (output) |
+| `total_duration` | Total time in nanoseconds |
+| `load_duration` | Time to load the model into memory, in nanoseconds (large on the first call) |
+| `prompt_eval_duration` | Time spent reading your prompt, in nanoseconds |
+| `eval_duration` | Time spent generating the answer, in nanoseconds |
+
+Generating speed in tokens per second is `eval_count / (eval_duration / 1e9)`. This is the number you will later compare against on-device runs.
+
+---
+
+## Part 2: Your project structure and setup (15 min)
+
+You have already installed Ollama, pulled `llama3.2:3b`, and created the project, so this part documents what you built. Your project uses uv’s **src layout**, the standard way to package Python code. The first draft of this guide assumed a flat layout, so everything in this doc now follows yours.
+
+```text
+docsrag/
+├── .venv/                # virtual environment, managed by uv (never commit)
+├── scratch/              # throwaway experiment scripts
+│   ├── raw_call.py       # Part 3: raw HTTP call
+│   ├── lib_call.py       # Part 4: SDK call
+│   └── generate_demo.py  # Part 5: try out llm.py
+├── src/
+│   └── docsrag/          # the real package, imported as docsrag
+│       ├── __init__.py   # generated by uv; leave it alone
+│       └── llm.py        # Part 5: today’s deliverable
+├── tests/
+│   └── test_llm.py       # Part 6
+├── .env                  # your real local settings (git-ignored)
+├── .env.example          # committed template of the settings
+├── .gitignore
+├── .python-version
+├── pyproject.toml        # metadata and dependencies
+├── README.md
+└── uv.lock               # exact locked versions
+```
+
+**What each part is for**
+
+- **`src/docsrag/`:** the real package. uv installs it into `.venv` in editable mode, so `from docsrag.llm import OllamaGenerator` works from scripts and tests with no path tricks and no pytest `pythonpath` setting. Your edits take effect immediately.
+- **`scratch/`:** throwaway experiments. They are not part of the package and are not tested.
+- **`tests/`:** pytest only collects files named `test_*.py`. Your `tests/test_llm.py` is correct; the earlier `tests_llm.py` would have been silently ignored.
+- **`.env` and `.env.example`:** `.env` holds your real settings and is git-ignored (you confirmed it with `git check-ignore`). `.env.example` is the template you commit.
+
+**Your settings**, as in your `.env.example`:
+
+```text
+LLM_MODEL=llama3.2:3b
+OLLAMA_URL=http://localhost:11434
+```
+
+Ollama needs no API key. `LLM_MODEL` picks the model and `OLLAMA_URL` says where the server is. The generic name `LLM_MODEL` is a good choice: a hosted provider can reuse the same variable later. All code in this guide reads these two names.
+
+**Two notes on your `pyproject.toml`**
+
+1. `pytest` and `ruff` are listed as normal dependencies. That works, but they are dev tools. Optional tidy-up: `uv remove pytest ruff`, then `uv add --dev pytest ruff`.
+2. The `[project.scripts]` entry for `docsrag` points at a `main()` function in `src/docsrag/__init__.py`. Leave it as generated. Today’s demo lives in `scratch/`, and we turn the project into a proper CLI later.
+
+**Commands you will use** (PowerShell, from the project root):
+
+```powershell
+uv run python scratch/raw_call.py
+uv run python scratch/lib_call.py
+uv run python scratch/generate_demo.py
+uv run pytest -q
+uv run ruff check .
+```
+
+Always run scripts with `uv run` so they use the project’s `.venv` and see the installed `docsrag` package.
+
+---
+
+## Part 3: Raw HTTP call (15 min)
+
+Create `scratch/raw_call.py`:
+
+```python
+import json
+import os
+import time
+
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv()  # reads .env so os.getenv can see LLM_MODEL and OLLAMA_URL
+
+MODEL = os.getenv('LLM_MODEL', 'llama3.2:3b')
+URL = os.getenv('OLLAMA_URL', 'http://localhost:11434')
+
+payload = {
+    'model': MODEL,
+    'messages': [
+        {'role': 'system', 'content': 'You are a concise ML engineer.'},
+        {'role': 'user', 'content': 'In two sentences, what is INT8 quantization?'},
+    ],
+    'stream': False,  # /api/chat streams by default, so we turn it off
+    'options': {'temperature': 0, 'num_predict': 200},
+}
+
+start = time.perf_counter()
+resp = httpx.post(f'{URL}/api/chat', json=payload, timeout=120)
+latency = time.perf_counter() - start
+resp.raise_for_status()
+
+print('status', resp.status_code, 'latency:', round(latency, 1), 's')
+print(json.dumps(resp.json(), indent=2))
+```
+
+Run it with `uv run python scratch/raw_call.py`. Two additions compared with a bare call: `load_dotenv()` copies the values in `.env` into environment variables (Python ignores `.env` on its own), and `time.perf_counter()` measures how long the request took from your side.
+
+**What this teaches:**
+
+- `httpx.post(...)` sends the JSON request. `json=payload` serializes the dict for you.
+- `stream: False` means “give me one complete reply” instead of a stream of pieces.
+- `raise_for_status()` turns HTTP errors (4xx/5xx) into exceptions instead of silently continuing.
+
+**Exercise:** run it twice. Compare `load_duration` on the first run (model loading) with the second (model already in memory). Then try `num_predict: 10` and look at `done_reason`.
+
+**Your run, for reference:** status 200 in 4.8 s as measured by your script. In the response, `load_duration` was about 1.75 s (the model loading, normal on a first call), the prompt was 36 tokens, the answer 94 tokens, and `eval_duration` about 0.89 s, which is roughly 105 tokens per second. Ollama’s own `total_duration` was about 2.7 s, so about 2 s of your 4.8 s was outside generation; compare on a warm second run. Save these numbers in your notes as your baseline. One field that is not in the table above is `prompt_eval_cached_count` (0 for you), which appears to count prompt tokens reused from a cache.
+
+---
+
+## Part 4: SDK call and full response (15 min)
+
+Create `scratch/lib_call.py`:
+
+```python
+import os
+
+import ollama
+from dotenv import load_dotenv
+
+load_dotenv()
+
+client = ollama.Client(host=os.getenv('OLLAMA_URL', 'http://localhost:11434'), timeout=120)
+
+response = client.chat(
+    model=os.getenv('LLM_MODEL', 'llama3.2:3b'),
+    messages=[{'role': 'user', 'content': 'Name three uses of on-device ML.'}],
+    options={'temperature': 0, 'num_predict': 200},
+)
+
+print(response)  # print EVERYTHING once so you see every field
+print('---')
+print('answer:', response.message.content)
+print('prompt tokens:', response.prompt_eval_count)
+print('output tokens:', response.eval_count)
+print('tokens/s:', response.eval_count / (response.eval_duration / 1e9))
+```
+
+Run it with `uv run python scratch/lib_call.py`.
+
+**What this teaches:**
+
+- `ollama.Client` is the object that holds the server address and timeout and sends requests. You create it once and reuse it.
+- `client.chat(...)` does the same thing as the raw HTTP call, and returns a typed response object, so you read `response.message.content` instead of digging through a dict.
+
+**Exercise:** map each printed field to the table in section 1.7. Anything you cannot explain goes in your notes.
+
+---
+
+## Part 5: Build src/`docsrag/llm.py` (about 25 min)
+
+This is today’s deliverable. It is designed so that later phases can swap in a different generator (a hosted API, or an on-device model) without changing the rest of your app.
+
+```python
+from __future__ import annotations
+
+import logging
+import os
+import time
+from dataclasses import dataclass
+from typing import Protocol
+
+import httpx
+import ollama
+from dotenv import load_dotenv
+
+load_dotenv()
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+    text: str
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    latency_s: float
+    load_s: float
+    tokens_per_s: float
+    stop_reason: str | None
+
+
+class Generator(Protocol):
+    def generate(
+        self, prompt: str, system: str | None = None, temperature: float = 0.0
+    ) -> GenerationResult: ...
+
+
+class OllamaGenerator:
+    def __init__(
+        self,
+        model: str | None = None,
+        url: str | None = None,
+        timeout_s: float = 120.0,
+        max_retries: int = 3,
+        backoff_s: float = 1.0,
+        max_tokens: int = 512,
+    ) -> None:
+        self.model = model or os.getenv('LLM_MODEL', 'llama3.2:3b')
+        url = url or os.getenv('OLLAMA_URL', 'http://localhost:11434')
+        self._client = ollama.Client(host=url, timeout=timeout_s)
+        self.max_retries = max_retries
+        self.backoff_s = backoff_s
+        self.max_tokens = max_tokens
+
+    def generate(
+        self, prompt: str, system: str | None = None, temperature: float = 0.0
+    ) -> GenerationResult:
+        messages = []
+        if system:
+            messages.append({'role': 'system', 'content': system})
+        messages.append({'role': 'user', 'content': prompt})
+        resp, latency_s = self._chat_with_retry(messages, temperature)
+        result = self._to_result(resp, latency_s)
+        log.info(
+            'model=%s in=%d out=%d latency=%.2fs tok/s=%.1f',
+            result.model,
+            result.prompt_tokens,
+            result.completion_tokens,
+            result.latency_s,
+            result.tokens_per_s,
+        )
+        return result
+
+    def _chat_with_retry(self, messages: list[dict], temperature: float):
+        options = {'temperature': temperature, 'num_predict': self.max_tokens}
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                start = time.perf_counter()
+                resp = self._client.chat(
+                    model=self.model, messages=messages, options=options
+                )
+                return resp, time.perf_counter() - start
+            except ollama.ResponseError as e:
+                # 4xx means our request is wrong (e.g. model not found): retrying won't help
+                if e.status_code < 500 or attempt == self.max_retries:
+                    raise
+            except (ConnectionError, httpx.TimeoutException):
+                if attempt == self.max_retries:
+                    raise
+            wait = self.backoff_s * 2 ** (attempt - 1)
+            log.warning('attempt %d failed, retrying in %.1fs', attempt, wait)
+            time.sleep(wait)
+        raise RuntimeError('unreachable')
+
+    @staticmethod
+    def _to_result(resp, latency_s: float) -> GenerationResult:
+        completion = resp.eval_count or 0
+        eval_s = (resp.eval_duration or 0) / 1e9
+        return GenerationResult(
+            text=resp.message.content or '',
+            model=resp.model,
+            prompt_tokens=resp.prompt_eval_count or 0,
+            completion_tokens=completion,
+            latency_s=latency_s,
+            load_s=(resp.load_duration or 0) / 1e9,
+            tokens_per_s=completion / eval_s if eval_s > 0 else 0.0,
+            stop_reason=resp.done_reason,
+        )
+```
+
+Try it with `scratch/generate_demo.py`:
+
+```python
+import logging
+
+from docsrag.llm import OllamaGenerator
+
+logging.basicConfig(level=logging.INFO)
+gen = OllamaGenerator()
+r = gen.generate('Explain INT8 quantization in two sentences.', system='You are a concise ML engineer.')
+print(r.text)
+print(r)
+```
+
+Run it with `uv run python scratch/generate_demo.py`. The import works because uv installed your `src/docsrag` package into `.venv`.
+
+### Explanation: every piece of that file
+
+**`@dataclass(frozen=True)` and `GenerationResult`**
+
+- A `dataclass` is a class whose main job is to hold data. Python auto-generates `__init__`, `__repr__` and equality from the field list.
+- `frozen=True` makes instances read-only, so a result can’t be changed by accident after it is created.
+- Purpose: every generator returns the same shape, no matter which provider is behind it. Your later code (RAG, eval, API) only depends on this shape.
+- Fields: `text` is the answer, `prompt_tokens` and `completion_tokens` are your input and output token counts, `latency_s` is the wall-clock time of the call, `load_s` is model-load time, `tokens_per_s` is generation speed, and `stop_reason` is why it stopped.
+
+**`class Generator(Protocol)`**
+
+- A `Protocol` describes an interface by shape: “anything with a `generate(prompt, system, temperature)` method that returns a `GenerationResult` counts as a Generator.” No inheritance is needed.
+- Purpose: in Phase 4 you can write an `OnDeviceGenerator` and pass it anywhere a `Generator` is expected. This is the “swappable components” requirement from the project spec.
+
+**`class OllamaGenerator`**
+
+- The concrete implementation that talks to Ollama.
+- `__init__`: stores configuration. It reads defaults from environment variables, creates one `ollama.Client` (with the timeout), and keeps retry settings. Creating the client does not connect to the server yet.
+- `generate(prompt, system, temperature)`: the public method. It builds the message list (optional system message first, then the user message), calls the retrying helper, converts the raw response into a `GenerationResult`, logs a one-line summary, and returns it.
+- `_chat_with_retry(messages, temperature)`: the leading underscore means “internal helper”. It loops up to `max_retries` times. On success it returns the response and the elapsed time. On a failure that could be temporary (server error 5xx, connection refused, timeout) it waits and tries again, doubling the wait each time (**exponential backoff**: 1s, 2s, 4s). On a permanent failure (4xx such as a missing model) it raises immediately, because retrying would just waste time.
+- `_to_result(resp, latency_s)`: a `@staticmethod` (it doesn’t need `self`) that translates Ollama’s response into your own `GenerationResult`. The `or 0` guards cover fields that may be missing. It converts nanoseconds to seconds and computes tokens per second.
+
+**`log = logging.getLogger(__name__)`**
+
+- A logger named after the module. `log.info(...)` stays silent unless the app turns logging on (as `scratch/generate_demo.py` does). This replaces scattered `print` calls and prepares you for the per-stage latency logging in the final project.
+
+**`time.perf_counter()`**
+
+- A high-resolution clock for measuring durations. Use it rather than `time.time()` for benchmarks.
+
+---
+
+## Part 6: Tests that need no Ollama (about 10 min)
+
+Create `tests/test_llm.py`. It uses a fake client so retry behavior can be tested instantly and offline.
+
+```python
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from docsrag import llm
+from docsrag.llm import OllamaGenerator
+
+
+def fake_resp():
+    return SimpleNamespace(
+        message=SimpleNamespace(content='hello'),
+        model='fake-model',
+        prompt_eval_count=5,
+        eval_count=10,
+        eval_duration=1_000_000_000,
+        load_duration=0,
+        done_reason='stop',
+    )
+
+
+class FlakyClient:
+    def __init__(self, failures: int):
+        self.failures = failures
+        self.calls = 0
+        self.last_kwargs = None
+
+    def chat(self, **kwargs):
+        self.calls += 1
+        self.last_kwargs = kwargs
+        if self.calls <= self.failures:
+            raise httpx.ReadTimeout('slow')
+        return fake_resp()
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(llm.time, 'sleep', lambda s: None)
+
+
+def test_retries_then_succeeds():
+    gen = OllamaGenerator(model='x', max_retries=3)
+    gen._client = FlakyClient(failures=2)
+    result = gen.generate('hi')
+    assert result.text == 'hello'
+    assert gen._client.calls == 3
+
+
+def test_gives_up_after_max_retries():
+    gen = OllamaGenerator(model='x', max_retries=2)
+    gen._client = FlakyClient(failures=5)
+    with pytest.raises(httpx.ReadTimeout):
+        gen.generate('hi')
+    assert gen._client.calls == 2
+
+
+def test_system_prompt_is_sent_first():
+    gen = OllamaGenerator(model='x')
+    gen._client = FlakyClient(failures=0)
+    gen.generate('question', system='be brief')
+    msgs = gen._client.last_kwargs['messages']
+    assert msgs[0] == {'role': 'system', 'content': 'be brief'}
+    assert msgs[1]['role'] == 'user'
+
+
+def test_tokens_per_second():
+    gen = OllamaGenerator(model='x')
+    gen._client = FlakyClient(failures=0)
+    result = gen.generate('hi')
+    assert result.tokens_per_s == pytest.approx(10.0)
+    assert result.completion_tokens == 10
+```
+
+Run with `uv run pytest -q`.
+
+**What the test code does:**
+
+- `fake_resp()` builds an object with the same attributes as a real Ollama response, using `SimpleNamespace` (a bare object that holds attributes).
+- `FlakyClient` is a stand-in for `ollama.Client` that fails a chosen number of times and then succeeds. This is called a **fake** (a test double).
+- The `no_sleep` fixture (`autouse=True` means it runs for every test) replaces `time.sleep` so backoff doesn’t slow the tests. `monkeypatch` is pytest’s tool for temporarily replacing things and automatically undoing the change.
+- `pytest.raises(...)` asserts that an exception is raised. `pytest.approx` compares floats safely.
+
+---
+
+## Part 7: Exercises and done checklist
+
+**Extra exercises (do after the main build):**
+
+1. Run `scratch/generate_demo.py` twice and compare `load_s` between the first and second call.
+2. Set `max_tokens=15` and confirm `stop_reason` becomes `length`.
+3. Stop Ollama (quit the app) and run `scratch/generate_demo.py`. Confirm you get a clear connection error after retries. Then restart it.
+4. Set `LLM_MODEL` to a name you haven’t pulled and confirm it fails immediately without retrying. (Tests only cover timeouts, so this checks your 4xx logic.)
+5. Write one more test: a 4xx `ollama.ResponseError` should not be retried.
+
+**Done when:**
+
+- [x] Raw call and SDK call scripts run and you can explain each response field
+- [x] `generate()` returns a `GenerationResult` with token counts, latency, and tokens/s
+- [x] Tests pass with `uv run pytest`
+- [x] `uv run ruff check .` is clean
+- [x] Committed to Git with `.env` ignored
+- [x] Notes written: your model name, first-call vs warm-call latency, tokens/s on your machine
+
+---
+
+## Part 8: Self-check questions
+
+1. Why do we resend the whole conversation on every call? *(The API is stateless; the model keeps no memory.)*
+2. What does `done_reason: length` tell you? *(The answer was cut off by the token cap.)*
+3. Why is the first call slower than the second? *(The model must be loaded into memory; see `load_duration`.)*
+4. Why don’t we retry a 404 “model not found”? *(It is a permanent error, and retrying can’t fix it.)*
+5. Why define a `Generator` Protocol? *(So the rest of the app doesn’t depend on Ollama and Phase 4 can swap in an on-device model.)*
+
+---
+
+## Troubleshooting
+
+- **Connection refused:** Ollama is not running. Start the Ollama app or run `ollama serve`.
+- **Model not found (404):** run `ollama list` and set `LLM_MODEL` in `.env` to an exact name from the list.
+- **Very slow answers:** the model may be too big for your RAM. Use a smaller one, and check `ollama ps`.
+- **Empty or cut-off text:** check `done_reason` and raise `max_tokens`.
+- **`ModuleNotFoundError: docsrag`:** run scripts with `uv run`, not plain `python`, so the editable install in `.venv` is used. Confirm the file is `src/docsrag/__init__.py`.
+- **pytest finds no tests:** test files must be named `test_*.py` and live in `tests/`.
+- **Changes to `.env` seem ignored:** the script needs `load_dotenv()`, and you must restart it after editing `.env`.
+
+---
+
+## Reference (only if you want to go deeper)
+
+You should not need these today. All are official:
+
+- Ollama API reference: in the Ollama GitHub repo under `docs/api.md`, and the docs site at docs.ollama.com
+- Ollama Python library: GitHub `ollama/ollama-python`
+- pytest docs: docs.pytest.org (fixtures and monkeypatch sections)
+- Python `dataclasses` and `typing.Protocol`: docs.python.org
+
+I wrote this guide from my own knowledge of Ollama’s API rather than from freshly checked docs, so if a field name or command doesn’t match what you see, trust the output on your machine and tell me what differs.
+
+## Tomorrow: Day 2 preview
+
+Prompting and parameters. You will run the same task 10 times at temperature 0 and at 1.0, measure the variance, and extend `GenerationResult` with a simple cost and speed report (for a local model, cost becomes tokens/s and energy-style metrics rather than dollars).
