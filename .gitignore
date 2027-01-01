@@ -4,3 +4,4 @@ __pycache__/
 *.npy
 .pytest_cache/
 data/chunks.jsonl
+data/index.json

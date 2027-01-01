@@ -1,6 +1,17 @@
 [
-  {"q": "How do I install the tool?", "source": "guide.md"},
-  {"q": "Who won the 1998 World Cup?", "source": null},
-  {"q": "What is the ant's name?", "source": null},
-  {"q": "What is hugginface?", "source": null}
+  {"q": "What is the ant's name?", "source": "MarytheAnt.txt"},
+  {"q": "Why was the queen unhappy with Mary?", "source": "MarytheAnt.txt"},
+  {"q": "What did Mary use to sail across the pond on her way out?", "source": "MarytheAnt.txt"},
+  {"q": "What did the blob turn into to help Mary cross the water?", "source": "MarytheAnt.txt"},
+  {"q": "How did the blob help carry more crumbs?", "source": "MarytheAnt.txt"},
+  {"q": "What colour are the rooftops in Azul?", "source": "azul.txt"},
+  {"q": "What animal do you ride to find the road to Azul?", "source": "azul.txt"},
+  {"q": "Who tells the traveller about the two paths?", "source": "azul.txt"},
+  {"q": "Why is the faster path so hard to walk?", "source": "azul.txt"},
+  {"q": "What is the secret of Azul City?", "source": "azul.txt"},
+  {"q": "What is the queen ant's name?", "source": null},
+  {"q": "What colour is the blob?", "source": null},
+  {"q": "How many people live in Azul City?", "source": null},
+  {"q": "What is the mule's name?", "source": null},
+  {"q": "Who won the 1998 World Cup?", "source": null}
 ]
